@@ -51,6 +51,8 @@ async def send_request(
     client: httpx.AsyncClient,
     endpoint: str,
     chaos_profile: str | None = None,
+    prompt_version: str | None = None,
+    set_chaos: bool = True,
 ) -> None:
     customer = random.choice(FAKE_CUSTOMERS)
 
@@ -61,12 +63,12 @@ async def send_request(
         "email": customer["email"],
         "phone": customer["phone"],
         "pan": customer["pan"],
-        "prompt_version": "v2" if chaos_profile == "v2_regression" else "v1",
+        "prompt_version": prompt_version
+        or ("v2" if chaos_profile == "v2_regression" else "v1"),
     }
 
     try:
-        if chaos_profile:
-            # TODO(attendee): Instrument chaos-profile traffic separately.
+        if chaos_profile and set_chaos:
             await client.post(
                 "/admin/chaos",
                 json={"profile": chaos_profile},
@@ -76,11 +78,32 @@ async def send_request(
         print(
             f"{endpoint:8} | "
             f"chaos={chaos_profile or 'none':16} | "
-            f"status={response.status_code}"
+            f"v={payload['prompt_version']} | "
+            f"status={response.status_code} | "
+            f"trace={response.headers.get('x-trace-id', '-')}"
         )
 
     except httpx.HTTPError as exc:
         print(f"{endpoint} | request failed: {exc}")
+
+
+async def run_sustained(
+    total_requests: int, interval: float, chaos: str | None, v2_share: float
+) -> None:
+    """Steady traffic with an optional *sustained* fault (for alert demos)."""
+    endpoints = ["/ask", "/rag", "/agent"]
+    async with httpx.AsyncClient(base_url=BASE_URL, timeout=30.0) as client:
+        await client.post("/admin/chaos", json={"profile": chaos})
+        try:
+            for _ in range(total_requests):
+                version = "v2" if random.random() < v2_share else "v1"
+                await send_request(
+                    client, random.choice(endpoints), chaos, version, set_chaos=False
+                )
+                await asyncio.sleep(interval)
+        finally:
+            await client.post("/admin/chaos", json={"profile": None})
+    print(f"\nFinished {total_requests} requests (chaos={chaos or 'none'}).")
 
 
 async def run_traffic(total_requests: int, interval: float) -> None:
@@ -125,14 +148,29 @@ async def run_traffic(total_requests: int, interval: float) -> None:
 
 
 def main() -> None:
+    global BASE_URL
     parser = argparse.ArgumentParser(
         description="Generate synthetic customer-support traffic."
     )
     parser.add_argument("--requests", type=int, default=100)
     parser.add_argument("--interval", type=float, default=0.2)
+    parser.add_argument(
+        "--chaos",
+        choices=CHAOS_PROFILES + ["none"],
+        help="hold one fault profile on for the whole run (alert demo mode)",
+    )
+    parser.add_argument(
+        "--v2-share", type=float, default=None, help="fraction of requests on prompt v2 (0..1)"
+    )
+    parser.add_argument("--base-url", default=BASE_URL)
     args = parser.parse_args()
 
-    asyncio.run(run_traffic(args.requests, args.interval))
+    BASE_URL = args.base_url
+    if args.chaos or args.v2_share is not None:
+        chaos = None if args.chaos in (None, "none") else args.chaos
+        asyncio.run(run_sustained(args.requests, args.interval, chaos, args.v2_share or 0.0))
+    else:
+        asyncio.run(run_traffic(args.requests, args.interval))
 
 
 if __name__ == "__main__":

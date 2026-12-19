@@ -20,3 +20,6 @@ dist/
 # IDE
 .vscode/settings.json
 .idea/
+
+# local tool binaries
+.tools/
