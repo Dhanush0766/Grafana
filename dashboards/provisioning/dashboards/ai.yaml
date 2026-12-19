@@ -1,0 +1,13 @@
+# File-provisions the generated dashboards (dashboards/json, built by dashboards/build.py)
+apiVersion: 1
+providers:
+  - name: ai-support-observability
+    orgId: 1
+    folder: AI Support Observability
+    folderUid: ai-support-obs
+    type: file
+    disableDeletion: false
+    allowUiUpdates: true
+    updateIntervalSeconds: 30
+    options:
+      path: /otel-lgtm/ai-dashboards

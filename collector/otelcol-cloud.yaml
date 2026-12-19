@@ -1,0 +1,150 @@
+# Local OpenTelemetry Collector (otelcol-contrib) -> Grafana Cloud
+#
+#   app --OTLP--> [memory_limiter, transform/pii] -> forward -> [tail_sampling, batch] -> Grafana Cloud
+#
+# * Layer-3 PII redaction (the app already redacts twice before export)
+# * Quality-aware tail sampling: keep 100% of errors, slow, soft-failure,
+#   poor-retrieval, MCP-retry and high-token traces; 50% of v2; 10% of healthy.
+# * Savings receipt: otelcol_receiver_accepted_spans (before) vs
+#   otelcol_exporter_sent_spans (after), plus http_server_request_body_size bytes.
+#
+# Env: GRAFANA_OTLP_ENDPOINT, GRAFANA_OTLP_AUTH (base64 "instance_id:token")
+# Run: python scripts/run_stack.py   (starts this collector + the app)
+
+extensions:
+  health_check:
+    endpoint: 127.0.0.1:13133
+
+receivers:
+  otlp:
+    protocols:
+      grpc:
+        endpoint: 127.0.0.1:4317
+      http:
+        endpoint: 127.0.0.1:4318
+
+  # The collector's own metrics (dropped spans, exporter failures, sampling decisions)
+  prometheus/collector:
+    config:
+      scrape_configs:
+        - job_name: otel-collector
+          scrape_interval: 15s
+          static_configs:
+            - targets: ["127.0.0.1:8888"]
+
+processors:
+  memory_limiter:
+    check_interval: 1s
+    limit_mib: 512
+    spike_limit_mib: 128
+
+  # ---- Layer-3 PII safety net (RE2 regex; mirrors demo/demo/pii.py) ----
+  transform/pii:
+    error_mode: ignore
+    trace_statements:
+      - context: span
+        statements:
+          - replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+          - replace_all_patterns(attributes, "value", "\\b[A-Z]{5}[0-9]{4}[A-Z]\\b", "[REDACTED_PAN]")
+          - replace_all_patterns(attributes, "value", "(\\+?\\d{1,3}[\\s-]?)?\\b[6-9]\\d{4}[\\s-]?\\d{5}\\b", "[REDACTED_PHONE]")
+          - replace_all_patterns(attributes, "value", "\\b\\d{3}[\\s-]\\d{3}[\\s-]\\d{4}\\b", "[REDACTED_PHONE]")
+          - replace_pattern(name, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+      - context: spanevent
+        statements:
+          - replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+          - replace_all_patterns(attributes, "value", "\\b[A-Z]{5}[0-9]{4}[A-Z]\\b", "[REDACTED_PAN]")
+          - replace_all_patterns(attributes, "value", "(\\+?\\d{1,3}[\\s-]?)?\\b[6-9]\\d{4}[\\s-]?\\d{5}\\b", "[REDACTED_PHONE]")
+    log_statements:
+      - context: log
+        statements:
+          - replace_pattern(body, "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+          - replace_pattern(body, "\\b[A-Z]{5}[0-9]{4}[A-Z]\\b", "[REDACTED_PAN]")
+          - replace_pattern(body, "(\\+?\\d{1,3}[\\s-]?)?\\b[6-9]\\d{4}[\\s-]?\\d{5}\\b", "[REDACTED_PHONE]")
+          - replace_pattern(body, "\\b\\d{3}[\\s-]\\d{3}[\\s-]\\d{4}\\b", "[REDACTED_PHONE]")
+          - replace_all_patterns(attributes, "value", "[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\\.[A-Za-z]{2,}", "[REDACTED_EMAIL]")
+          - replace_all_patterns(attributes, "value", "\\b[A-Z]{5}[0-9]{4}[A-Z]\\b", "[REDACTED_PAN]")
+          - replace_all_patterns(attributes, "value", "(\\+?\\d{1,3}[\\s-]?)?\\b[6-9]\\d{4}[\\s-]?\\d{5}\\b", "[REDACTED_PHONE]")
+
+  # ---- Quality-aware tail sampling ----
+  tail_sampling:
+    decision_wait: 5s
+    num_traces: 50000
+    expected_new_traces_per_sec: 50
+    policies:
+      - name: keep-errors            # 429 bursts, MCP failures, 5xx
+        type: status_code
+        status_code: { status_codes: [ERROR] }
+      - name: keep-slow              # slow_rag (+2.1s) and anything >1.5s
+        type: latency
+        latency: { threshold_ms: 1500 }
+      - name: keep-soft-failures     # HTTP 200 but empty / fallback / ungrounded
+        type: boolean_attribute
+        boolean_attribute: { key: llm.soft_failure, value: true }
+      - name: keep-poor-retrieval    # empty or off-topic context
+        type: string_attribute
+        string_attribute: { key: rag.outcome, values: [empty, low_relevance] }
+      - name: keep-mcp-retries       # runaway tool loops
+        type: numeric_attribute
+        numeric_attribute: { key: mcp.retry_count, min_value: 1, max_value: 1000 }
+      - name: keep-high-token        # expensive requests (v2 uses ~3x tokens)
+        type: numeric_attribute
+        numeric_attribute: { key: llm.total_tokens, min_value: 150, max_value: 10000000 }
+      - name: sample-v2-canary       # 50% of the new prompt version
+        type: and
+        and:
+          and_sub_policy:
+            - name: is-v2
+              type: string_attribute
+              string_attribute: { key: prompt.version, values: [v2] }
+            - name: half
+              type: probabilistic
+              probabilistic: { sampling_percentage: 50 }
+      - name: sample-healthy-baseline
+        type: probabilistic
+        probabilistic: { sampling_percentage: 10 }
+
+  batch:
+    send_batch_size: 512
+    timeout: 5s
+
+connectors:
+  forward/sampling: {}
+
+exporters:
+  otlp_http/grafana_cloud:
+    endpoint: ${env:GRAFANA_OTLP_ENDPOINT}
+    headers:
+      Authorization: Basic ${env:GRAFANA_OTLP_AUTH}
+    sending_queue:
+      enabled: true
+    retry_on_failure:
+      enabled: true
+
+service:
+  extensions: [health_check]
+  telemetry:
+    metrics:
+      level: detailed
+      readers:
+        - pull:
+            exporter:
+              prometheus:
+                host: 127.0.0.1
+                port: 8888
+  pipelines:
+    traces/in:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/pii]
+      exporters: [forward/sampling]
+    traces/sampled:
+      receivers: [forward/sampling]
+      processors: [tail_sampling, batch]
+      exporters: [otlp_http/grafana_cloud]
+    metrics:
+      receivers: [otlp, prometheus/collector]
+      processors: [memory_limiter, batch]
+      exporters: [otlp_http/grafana_cloud]
+    logs:
+      receivers: [otlp]
+      processors: [memory_limiter, transform/pii, batch]
+      exporters: [otlp_http/grafana_cloud]

@@ -7,8 +7,14 @@ services:
       - "4317:4317"
       - "4318:4318"
     volumes:
+      # Collector: PII transform + quality-aware tail_sampling
       - ./docker/otel-lgtm/otelcol-config.yaml:/otel-lgtm/otelcol-config.yaml
+      # Grafana provisioning: datasources (exemplars -> Tempo, trace -> logs),
+      # dashboards and Unified Alerting rules, all as code
       - ./dashboards/provisioning/datasources:/otel-lgtm/grafana/conf/provisioning/datasources
+      - ./dashboards/provisioning/dashboards:/otel-lgtm/grafana/conf/provisioning/dashboards
+      - ./dashboards/provisioning/alerting:/otel-lgtm/grafana/conf/provisioning/alerting
+      - ./dashboards/json:/otel-lgtm/ai-dashboards
 
   demo-app:
     build:
@@ -19,6 +25,11 @@ services:
       - "8000:8000"
     environment:
       LLM_MODE: mock
-      OTLP_ENDPOINT: http://otel-lgtm:4317
+      OTEL_SERVICE_NAME: demo-service
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://otel-lgtm:4318
+      OTEL_EXPORTER_OTLP_PROTOCOL: http/protobuf
+      OTEL_METRIC_EXPORT_INTERVAL: "10000"
+      MCP_BASE_URL: http://127.0.0.1:8000
+      RAG_HYBRID_RERANK: "${RAG_HYBRID_RERANK:-true}"
     depends_on:
       - otel-lgtm
